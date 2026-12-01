@@ -275,6 +275,23 @@ class Poster {
       this.log('检测到 ' + (images.length - uniqueFiles.length) + ' 张重复图，自动复用第一个附件（不会重复上传）');
     }
 
+    // 坑（V1.7.3 修）：论坛会对**上传文件名**做敏感词过滤，工作台自动生成的
+    // img_20261201_mx4ttl6v_2vq6.png 这种随机串会被误判为敏感词，弹窗提示
+    // "因文件名包含敏感词而无法提交"，附件列表不新增，工具干等后报失败。
+    // 实测：同一张图内容不变、只换成安全文件名 → 立刻上传成功。
+    // 对策：上传前把每张图复制成纯安全文件名（pw_image_1.png ...），上传这些副本；
+    // 原草稿文件不动，aidByFile 仍按原始路径归位。
+    const safeDir = path.join(path.dirname(uniqueFiles[0]), '_safe_upload');
+    try { fs.mkdirSync(safeDir, { recursive: true }); } catch (e) {}
+    const safeFiles = uniqueFiles.map((p, i) => {
+      const ext = path.extname(p).toLowerCase();
+      const safeName = 'pw_image_' + (i + 1) + (['.png', '.jpg', '.jpeg', '.gif'].includes(ext) ? ext : '.png');
+      const safePath = path.join(safeDir, safeName);
+      fs.copyFileSync(p, safePath);
+      return safePath;
+    });
+    this.log('已为 ' + safeFiles.length + ' 张图生成安全文件名（避开论坛文件名敏感词过滤）');
+
     // 上传前预检（V1.8.0）：把每张图的格式/体积/尺寸/重复情况先报一遍，
     // 有问题的当场指出 —— 不用等发帖失败才知道是哪张。
     // 用户实测诉求："万一今后还有类似图片，需要提前排查出来，避免只有发帖失败后才知道"
@@ -411,9 +428,9 @@ class Poster {
 
     // 返回: { ok: 是否成功 }
     async function uploadOne(idx, useFile) {
-      const file = useFile || uniqueFiles[idx];
+      const file = useFile || safeFiles[idx];   // 用安全文件名上传，避免论坛文件名敏感词过滤
       const beforeTry = upload403;
-      this.log('上传第 ' + (idx + 1) + '/' + uniqueFiles.length + ' 张: ' + path.basename(file) +
+      this.log('上传第 ' + (idx + 1) + '/' + uniqueFiles.length + ' 张: ' + path.basename(uniqueFiles[idx]) +
         ' (' + infos[idx].fmt + ' ' + infos[idx].w + 'x' + infos[idx].h + ' ' + infos[idx].kb + 'KB)');
       await fileLoc.first().setInputFiles([file]);
       let all = [], got = 0;
@@ -498,6 +515,8 @@ class Poster {
     uniqueMd5s.forEach((m, idx) => { md5ToAid[m] = orderedAids[idx]; });
     const slotAids = md5s.map(m => md5ToAid[m]);
     this.log('上传完成, aids: ' + slotAids.map(a => a.aid).join(','));
+    // 安全文件名副本上传完就没用了 —— 清掉，避免堆积在草稿目录
+    try { for (const f of fs.readdirSync(safeDir)) fs.unlinkSync(path.join(safeDir, f)); fs.rmdirSync(safeDir); } catch (e) {}
     // 坑（V1.4.0 修）：iframeSel 曾经只在 fill() 里有，uploadImages 直接拿来用会
     // ReferenceError —— 带图发帖必挂。之前回归样例里没图，这个坑一直没暴露出来。
     const iframeSel = await fa.resolveSelector(page, 'editorIframe');
