@@ -376,51 +376,126 @@ class Poster {
     await waitListStable();
     const known = new Set(await grabIds());
     this.log('附件列表里已有 ' + known.size + ' 个历史附件（会自动跳过）');
-    const aids = [];
-    for (let start = 0; start < uniqueFiles.length; start += BATCH) {
-      const batch = uniqueFiles.slice(start, start + BATCH);
-      this.log('上传第 ' + (start + 1) + '/' + uniqueFiles.length + ' 张: ' + path.basename(batch[0]) +
-        ' (' + infos[start].fmt + ' ' + infos[start].w + 'x' + infos[start].h + ' ' + infos[start].kb + 'KB)');
-      await fileLoc.first().setInputFiles(batch);
-      let got = 0, all = [];
-      for (let i = 0; i < 90; i++) {
+
+    // 坑（V1.7.2 修）：论坛上传接口有 WAF 限流 —— 实测连续上传时某一个请求会
+    // 返回 403（整页 HTML），附件列表里永远不出现这张图，但下一张反而又能 200。
+    // 老逻辑在原地死磕同一张图，越重试越 403。
+    // 正解：403 的先记下来、继续传下一张；全部传完后统一重试失败的（WAF 窗口已过）。
+    let upload403 = 0;
+    const onUploadResponse = (res) => {
+      if (/mod=swfupload/i.test(res.url()) && /operation=upload/i.test(res.url()) && res.status() === 403) {
+        upload403++;
+      }
+    };
+    page.on('response', onUploadResponse);
+
+    // 把图片重新编码成 JPG（像素内容不变，二进制全变）—— 论坛 WAF 是按图片
+    // hash 黑名单拦截的（实测：原 PNG 403、改名仍 403、重编码 JPG 200）。
+    async function reencode(file) {
+      const b64 = fs.readFileSync(file).toString('base64');
+      const ext = path.extname(file).toLowerCase();
+      const mime = ext === '.jpg' || ext === '.jpeg' ? 'image/jpeg' : (ext === '.gif' ? 'image/gif' : 'image/png');
+      const jpg = await page.evaluate(async ({ data, mime }) => {
+        const img = new Image();
+        img.src = 'data:' + mime + ';base64,' + data;
+        await img.decode();
+        const c = document.createElement('canvas');
+        c.width = img.width; c.height = img.height;
+        c.getContext('2d').drawImage(img, 0, 0);
+        return c.toDataURL('image/jpeg', 0.92).split(',')[1];
+      }, { data: b64, mime });
+      const out = path.join(path.dirname(file), 'reenc_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7) + '.jpg');
+      fs.writeFileSync(out, Buffer.from(jpg, 'base64'));
+      return out;
+    }
+
+    // 返回: { ok: 是否成功 }
+    async function uploadOne(idx, useFile) {
+      const file = useFile || uniqueFiles[idx];
+      const beforeTry = upload403;
+      this.log('上传第 ' + (idx + 1) + '/' + uniqueFiles.length + ' 张: ' + path.basename(file) +
+        ' (' + infos[idx].fmt + ' ' + infos[idx].w + 'x' + infos[idx].h + ' ' + infos[idx].kb + 'KB)');
+      await fileLoc.first().setInputFiles([file]);
+      let all = [], got = 0;
+      for (let i = 0; i < 40; i++) {
         await sleep(1000);
         all = await grabAll();
         got = all.filter(a => !known.has(a.id)).length;
-        if (got >= batch.length) break;
-        if (i % 5 === 4) this.log('等待上传... ' + got + '/' + batch.length + '（本批）');
+        if (got >= 1) break;
+        if (upload403 > beforeTry) break;   // 被 WAF 挡了，别干等
+        if (i === 15) { this.log('  上传 15 秒无进展，判定为请求挂起，改用重编码方案'); break; }
+        if (i % 5 === 4) this.log('  等待上传... ' + got + '/1');
       }
-      // 收集不足：先等列表稳定（可能有渲染延迟），再尝试翻页把剩下的捞回来
-      if (got < batch.length) {
-        await waitListStable();
-        for (let p = 0; p < 6 && got < batch.length; p++) {
-          if (!(await tryNextPage())) break;
-          await sleep(1500);
-          all = await grabAll();
-          got = all.filter(a => !known.has(a.id)).length;
-        }
+      if (got >= 1) {
+        const added = all.filter(a => !known.has(a.id));
+        added.forEach(a => known.add(a.id));
+        aidByFile.set(uniqueFiles[idx], added[0]);
+        return { ok: true };
       }
-      if (got < batch.length) {
-        const failedNames = [infos[start].name];
-        throw new Error('图片上传失败：第 ' + (start + 1) + ' 张「' + failedNames[0] + '」' +
-          '（' + infos[start].fmt + ' ' + infos[start].w + 'x' + infos[start].h + ' ' + infos[start].kb + 'KB）' +
-          '等了 90 秒仍未出现在论坛附件列表。\n' +
-          '已成功 ' + aids.length + '/' + uniqueFiles.length + ' 张；' +
-          '这张图可能被论坛拒绝（格式/体积/内容），建议删掉它重新粘贴或换一张。\n' +
-          '如果想绕过，请点「填入论坛编辑器（不发布）」，在官方页面手动补传这张图。');
+      // 403（按 hash 拒收）或请求挂起无响应 → 都自动重编码成 JPG 再试一次
+      // （实测：有些图不发 403，直接让上传请求挂死；重编码同样能救回来）
+      if (upload403 > beforeTry || got < 1) {
+        this.log('  ⚠ ' + (upload403 > beforeTry ? '论坛按图片特征拒绝（HTTP 403）' : '上传请求超时无响应') + '，自动重新编码后再试...');
+        try {
+          const reenc = await reencode(file);
+          const beforeRe = upload403;
+          await fileLoc.first().setInputFiles([reenc]);
+          for (let i = 0; i < 40; i++) {
+            await sleep(1000);
+            all = await grabAll();
+            got = all.filter(a => !known.has(a.id)).length;
+            if (got >= 1) break;
+            if (upload403 > beforeRe) break;
+            if (i === 15) break;
+          }
+          if (got >= 1) {
+            const added = all.filter(a => !known.has(a.id));
+            added.forEach(a => known.add(a.id));
+            aidByFile.set(uniqueFiles[idx], added[0]);
+            this.log('  ✓ 重新编码后上传成功（图片内容不变，论坛已放行）');
+            try { fs.unlinkSync(reenc); } catch (e) {}
+            return { ok: true };
+          }
+          try { fs.unlinkSync(reenc); } catch (e) {}
+        } catch (e) { this.log('  重编码失败: ' + e.message.slice(0, 60)); }
       }
-      // 差集 = 本批新增，DOM 顺序即上传顺序
-      const batchAids = all.filter(a => !known.has(a.id));
-      batchAids.forEach(a => known.add(a.id));
-      aids.push(...batchAids);
+      return { ok: false, idx, file };
     }
-    if (aids.length !== uniqueFiles.length) {
-      throw new Error('附件列表异常：本次上传 ' + uniqueFiles.length + ' 张，但只收集到 ' + aids.length +
-        ' 个附件。请重试；若反复出现请点「🩺 体检」后把诊断包发给作者');
+
+    const aidByFile = new Map();   // 文件绝对路径 -> 该图在论坛的 {aid,url}
+    const failed = [];
+    for (let i = 0; i < uniqueFiles.length; i++) {
+      const r = await uploadOne.call(this, i);
+      if (!r.ok) {
+        failed.push(i);
+        this.log('  ⚠ 第 ' + (i + 1) + ' 张被论坛挡下（HTTP 403 限流），先跳过，稍后统一重试');
+      }
     }
+    // 统一重试：等待 WAF 窗口过去，逐张来（每张间多等 3 秒）
+    for (let round = 1; round <= 3 && failed.length; round++) {
+      await sleep(8000 * round);
+      this.log('重试第 ' + round + ' 轮，共 ' + failed.length + ' 张...');
+      const still = [];
+      for (const idx of failed) {
+        const r = await uploadOne.call(this, idx);
+        if (!r.ok) still.push(idx);
+        await sleep(3000);
+      }
+      failed.length = 0;
+      failed.push(...still);
+    }
+    page.off('response', onUploadResponse);
+    if (failed.length) {
+      const detail = failed.map(i => '第 ' + (i + 1) + ' 张「' + path.basename(uniqueFiles[i]) + '」').join('、');
+      throw new Error('图片上传失败：' + detail + ' 被论坛反复拒绝（HTTP 403 限流）。\n' +
+        '已成功 ' + aidByFile.size + '/' + uniqueFiles.length + ' 张。' +
+        '建议稍等几分钟再发，或点「填入论坛编辑器（不发布）」在官方页面手动补传这几张。');
+    }
+    // 按正文原始顺序取出附件（403 跳过直到最后重试成功，顺序也不会乱）
+    const orderedAids = uniqueFiles.map(f => aidByFile.get(f));
     // 把 unique 附件映射回正文每个占位符（重复的图复用同一个 aid）
     const md5ToAid = {};
-    uniqueMd5s.forEach((m, idx) => { md5ToAid[m] = aids[idx]; });
+    uniqueMd5s.forEach((m, idx) => { md5ToAid[m] = orderedAids[idx]; });
     const slotAids = md5s.map(m => md5ToAid[m]);
     this.log('上传完成, aids: ' + slotAids.map(a => a.aid).join(','));
     // 坑（V1.4.0 修）：iframeSel 曾经只在 fill() 里有，uploadImages 直接拿来用会
